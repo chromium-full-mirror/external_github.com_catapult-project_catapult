@@ -1,6 +1,7 @@
 # Copyright 2017 The Chromium Authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
+# pylint: disable=too-many-lines
 
 from __future__ import print_function
 from __future__ import division
@@ -9,12 +10,16 @@ from __future__ import absolute_import
 from flask import Flask
 import itertools
 import json
+import os
 
+from google.appengine.api import oauth
+from google.appengine.api import users
 import six
 from unittest import mock
 import webtest
 
 from dashboard import pinpoint_request
+from dashboard.api import api_auth
 from dashboard.common import namespaced_stored_object
 from dashboard.common import testing_common
 from dashboard.common import utils
@@ -118,9 +123,79 @@ class PinpointNewPerfTryRequestHandlerTest(testing_common.TestCase):
                      mock.MagicMock(return_value=False))
   def testPost_NotSheriff(self):
     response = self.testapp.post('/pinpoint/new/perf_try', expect_errors=True)
-    self.assertEqual(response.status_int, 400)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
     self.assertEqual({u'error': u'User "foo@chromium.org" not authorized.'},
                      json.loads(response.body))
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(
+      utils, 'IsValidSheriffUser',
+      mock.MagicMock(
+          side_effect=lambda email='': email == 'sheriff@google.com'))
+  def testPost_Unauthenticated_Returns401(self):
+    self.UnsetCurrentUser()
+    params = GenerateTryRequestParams({
+        'test_path': 'ChromiumPerf/mac/system_health/foo',
+        'story_filter': 'required',
+        'user': 'sheriff@google.com',
+    })
+    response = self.testapp.post(
+        '/pinpoint/new/perf_try', params=params, expect_errors=True)
+    self.assertEqual(response.status_int, 401)
+    self.assertEqual({'error': 'User not authenticated.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(
+      utils, 'GetEmail',
+      mock.MagicMock(side_effect=oauth.OAuthRequestError('invalid token')))
+  def testPost_InvalidOAuthToken_Returns401(self):
+    params = GenerateTryRequestParams({
+        'test_path': 'ChromiumPerf/mac/system_health/foo',
+        'story_filter': 'required',
+    })
+    response = self.testapp.post(
+        '/pinpoint/new/perf_try', params=params, expect_errors=True)
+    self.assertEqual(response.status_int, 401)
+    self.assertEqual({'error': 'User not authenticated.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(
+      utils, 'IsValidSheriffUser',
+      mock.MagicMock(
+          side_effect=lambda email='': email == 'sheriff@google.com'))
+  def testPost_UnauthorizedCallerWithSheriffUserParam_Returns403(self):
+    self.SetCurrentUser('other@example.com')
+    params = GenerateTryRequestParams({
+        'test_path': 'ChromiumPerf/mac/system_health/foo',
+        'story_filter': 'required',
+        'user': 'sheriff@google.com',
+    })
+    response = self.testapp.post(
+        '/pinpoint/new/perf_try', params=params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual({'error': 'User "other@example.com" not authorized.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPinpointParams_IgnoresUserParam(self):
+    params = GenerateTryRequestParams({
+        'test_path': 'ChromiumPerf/mac/system_health/foo',
+        'story_filter': 'required',
+        'user': 'other@chromium.org',
+    })
+    results = pinpoint_request.PinpointParamsFromPerfTryParams(params)
+    self.assertEqual('foo@chromium.org', results['user'])
 
   @mock.patch.object(utils, 'IsValidSheriffUser',
                      mock.MagicMock(return_value=True))
@@ -145,6 +220,8 @@ class PinpointNewPerfTryRequestHandlerTest(testing_common.TestCase):
 
     expected_args = mock.call({'test': 'result'})
     self.assertEqual([expected_args], mock_pinpoint.call_args_list)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
     self.assertEqual({'foo': 'bar'}, json.loads(response.body))
 
   @mock.patch.object(utils, 'IsValidSheriffUser',
@@ -335,9 +412,405 @@ class PinpointNewBisectRequestHandlerTest(testing_common.TestCase):
                      mock.MagicMock(return_value=False))
   def testPost_NotSheriff(self):
     response = self.testapp.post('/pinpoint/new/bisect', expect_errors=True)
-    self.assertEqual(response.status_int, 400)
+    self.assertEqual(response.status_int, 403)
     self.assertEqual({u'error': u'User "foo@chromium.org" not authorized.'},
                      json.loads(response.body))
+
+  def _AddBisectTestMetadata(self):
+    testing_common.AddTests(['ChromiumPerf'], ['mac'],
+                            {'system_health': {
+                                'foo': {}
+                            }})
+    return GenerateBisectRequestParams({
+        'test_path': 'ChromiumPerf/mac/system_health/foo',
+        'story_filter': 'foo',
+    })
+
+  def _AssertUserDelegationLog(self, logs, requester, user, enforced):
+    expected = ('[UserDelegation] endpoint=/pinpoint/new/bisect '
+                'check=requester_not_allowed_to_delegate requester=%s user=%s '
+                'enforced=%s' % (requester, user, enforced))
+    self.assertTrue(
+        any(line.endswith(expected) for line in logs.output), logs.output)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(
+      utils, 'IsValidSheriffUser',
+      mock.MagicMock(
+          side_effect=lambda email='': email == 'sheriff@google.com'))
+  def testPost_Unauthenticated_Returns401(self):
+    self.UnsetCurrentUser()
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'sheriff@google.com'
+    response = self.testapp.post(
+        '/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 401)
+    self.assertEqual({'error': 'User not authenticated.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(
+      oauth, 'get_current_user',
+      mock.MagicMock(side_effect=oauth.OAuthRequestError('invalid token')))
+  def testPost_InvalidOAuthToken_Returns401(self):
+    self.UnsetCurrentUser()
+    params = self._AddBisectTestMetadata()
+    environ_patch = {
+        'PATH_INFO': '/pinpoint/new/bisect',
+        'HTTP_AUTHORIZATION': 'Bearer invalid',
+    }
+    with mock.patch.dict(os.environ, environ_patch):
+      response = self.testapp.post(
+          '/pinpoint/new/bisect',
+          params,
+          extra_environ=environ_patch,
+          expect_errors=True)
+    self.assertEqual(response.status_int, 401)
+    self.assertEqual({'error': 'User not authenticated.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(
+      utils, 'IsValidSheriffUser',
+      mock.MagicMock(
+          side_effect=lambda email='': email == 'sheriff@google.com'))
+  def testPost_UnauthorizedCallerWithSheriffUserParam_Returns403(self):
+    self.SetCurrentUser('other@example.com')
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'sheriff@google.com'
+    response = self.testapp.post(
+        '/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual({'error': 'User "other@example.com" not authorized.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPinpointParams_SameUserDifferentCase_NoDelegation(self):
+    params = self._AddBisectTestMetadata()
+    params['user'] = ' FOO@chromium.org '
+    results = pinpoint_request.PinpointParamsFromBisectParams(params)
+    self.assertEqual('foo@chromium.org', results['user'])
+    utils.IsAllowedToDelegate.assert_not_called()
+
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_SameUserDifferentCase_Succeeds(self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    params = self._AddBisectTestMetadata()
+    params['user'] = ' FOO@chromium.org '
+    response = self.testapp.post('/pinpoint/new/bisect', params)
+    self.assertEqual(response.status_int, 200)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
+    self.assertEqual('foo@chromium.org', mock_pinpoint.call_args[0][0]['user'])
+    utils.IsAllowedToDelegate.assert_not_called()
+
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPinpointParams_WhitespaceUserParam_UsesCaller(self):
+    params = self._AddBisectTestMetadata()
+    params['user'] = '   '
+    results = pinpoint_request.PinpointParamsFromBisectParams(params)
+    self.assertEqual('foo@chromium.org', results['user'])
+    utils.IsAllowedToDelegate.assert_not_called()
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_RepeatedUserParam_Returns400(self):
+    params = list(self._AddBisectTestMetadata().items())
+    params += [('user', 'a@chromium.org'), ('user', 'b@chromium.org')]
+    response = self.testapp.post(
+        '/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 400)
+    self.assertIn('error', json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_QueryAndFormUserParams_Returns400(self):
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'b@chromium.org'
+    response = self.testapp.post(
+        '/pinpoint/new/bisect?user=a@chromium.org', params, expect_errors=True)
+    self.assertEqual(response.status_int, 400)
+    self.assertIn('error', json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPinpointParams_NonStringUserParam_RaisesError(self):
+    params = self._AddBisectTestMetadata()
+    params['user'] = ['a@chromium.org', 'b@chromium.org']
+    with self.assertRaises(pinpoint_request.InvalidParamsError):
+      pinpoint_request.PinpointParamsFromBisectParams(params)
+
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=True))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_OAuthServiceAccount_DelegatedUserStripped(self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(
+        users.User('perf-sa@skia-infra-corp.iam.gserviceaccount.com'))
+    params = self._AddBisectTestMetadata()
+    params['user'] = ' Alice@Google.com '
+    response = self.Post('/pinpoint/new/bisect', params)
+    self.assertEqual(response.status_int, 200)
+    self.assertEqual('Alice@Google.com', mock_pinpoint.call_args[0][0]['user'])
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_OAuthNonServiceAccount_DisallowedClientId_Returns403(self):
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User('alice@google.com'))
+    self.SetCurrentClientIdOAuth('unlisted-client-id')
+    params = self._AddBisectTestMetadata()
+    response = self.Post('/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual({'error': 'OAuth client not authorized.'},
+                     json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_OAuthNonServiceAccount_AllowlistedClientId_Succeeds(self):
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User('alice@google.com'))
+    self.SetCurrentClientIdOAuth(api_auth.OAUTH_CLIENT_ID_ALLOWLIST[0])
+    params = self._AddBisectTestMetadata()
+    response = self.Post('/pinpoint/new/bisect', params)
+    self.assertEqual(response.status_int, 200)
+    self.assertEqual('alice@google.com',
+                     pinpoint_service.NewJob.call_args[0][0]['user'])
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_OAuthAccessTokenQueryParam_DisallowedClientId_Returns403(self):
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User('alice@google.com'))
+    self.SetCurrentClientIdOAuth('unlisted-client-id')
+    params = self._AddBisectTestMetadata()
+    environ_patch = {'PATH_INFO': '/pinpoint/new/bisect'}
+    with mock.patch.dict(os.environ, environ_patch):
+      os.environ.pop('HTTP_AUTHORIZATION', None)
+      with self.assertLogs(level='INFO') as logs:
+        response = self.testapp.post(
+            '/pinpoint/new/bisect?access_token=sample-token-value',
+            params,
+            extra_environ=environ_patch,
+            expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertFalse(pinpoint_service.NewJob.called)
+    self.assertFalse(
+        any('sample-token-value' in line for line in logs.output), logs.output)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_OAuthAccessTokenQueryParam_RedactedInInfoLogs(self):
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User('alice@google.com'))
+    self.SetCurrentClientIdOAuth(api_auth.OAUTH_CLIENT_ID_ALLOWLIST[0])
+    params = self._AddBisectTestMetadata()
+    environ_patch = {'PATH_INFO': '/pinpoint/new/bisect'}
+    with mock.patch.dict(os.environ, environ_patch):
+      os.environ.pop('HTTP_AUTHORIZATION', None)
+      with self.assertLogs(level='INFO') as logs:
+        response = self.testapp.post(
+            '/pinpoint/new/bisect?access_token=sample-token-value',
+            params,
+            extra_environ=environ_patch)
+    self.assertEqual(response.status_int, 200)
+    self.assertTrue(
+        any('[REDACTED]' in line for line in logs.output), logs.output)
+    self.assertFalse(
+        any('sample-token-value' in line for line in logs.output), logs.output)
+
+  @mock.patch.object(pinpoint_service, 'NewJob',
+                     mock.MagicMock(return_value={'jobId': 'job-1'}))
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=True))
+  def testPost_DelegatedUser_RealSheriffDomainValidation(self):
+    testing_common.SetSheriffDomains(['google.com'])
+    self.SetCurrentUser('caller@google.com')
+    params = self._AddBisectTestMetadata()
+
+    for invalid_user in ('@google.com', 'a@b@google.com',
+                         'foo\nbar@google.com'):
+      bad_params = dict(params)
+      bad_params['user'] = invalid_user
+      response = self.testapp.post(
+          '/pinpoint/new/bisect', bad_params, expect_errors=True)
+      self.assertEqual(response.status_int, 400, invalid_user)
+      self.assertEqual({'error': 'User must be a valid email address.'},
+                       json.loads(response.body))
+    self.assertFalse(pinpoint_service.NewJob.called)
+
+    valid_params = dict(params)
+    valid_params['user'] = 'Alice@Google.com'
+    response = self.testapp.post('/pinpoint/new/bisect', valid_params)
+    self.assertEqual(response.status_int, 200)
+    self.assertEqual('Alice@Google.com',
+                     pinpoint_service.NewJob.call_args[0][0]['user'])
+
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=True))
+  @mock.patch.object(
+      utils, 'IsValidSheriffUser',
+      mock.MagicMock(side_effect=lambda email='': email == 'foo@chromium.org'))
+  def testPost_DelegatedUserNotAuthorized_Returns403(self, mock_pinpoint):
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'user<sample>@example.com'
+    response = self.testapp.post(
+        '/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
+    self.assertEqual({'error': 'Delegated user not authorized.'},
+                     json.loads(response.body))
+    self.assertNotIn(b'user<sample>', response.body)
+    self.assertNotIn(b'example.com', response.body)
+    self.assertFalse(mock_pinpoint.called)
+
+  @mock.patch.object(pinpoint_request, '_ENFORCE_USER_DELEGATION', False)
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_DelegationNotAllowed_CookieHuman_Returns403(self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'bar@chromium.org'
+    with self.assertLogs(level='WARNING') as logs:
+      response = self.testapp.post(
+          '/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
+    self.assertIn('error', json.loads(response.body))
+    self._AssertUserDelegationLog(logs, 'foo@chromium.org', 'bar@chromium.org',
+                                  True)
+    self.assertFalse(mock_pinpoint.called)
+
+  @mock.patch.object(pinpoint_request, '_ENFORCE_USER_DELEGATION', False)
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_DelegationNotAllowed_OAuthNonServiceAccount_Returns403(
+      self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User('alice@google.com'))
+    self.SetCurrentClientIdOAuth(api_auth.OAUTH_CLIENT_ID_ALLOWLIST[0])
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'bar@chromium.org'
+    with self.assertLogs(level='WARNING') as logs:
+      response = self.Post('/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
+    self.assertIn('error', json.loads(response.body))
+    self._AssertUserDelegationLog(logs, 'alice@google.com', 'bar@chromium.org',
+                                  True)
+    self.assertFalse(mock_pinpoint.called)
+
+  @mock.patch.object(pinpoint_request, '_ENFORCE_USER_DELEGATION', True)
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_DelegationNotAllowed_ServiceAccount_Enforced_Returns403(
+      self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    sa = 'perf-sa@skia-infra-corp.iam.gserviceaccount.com'
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User(sa))
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'bar@chromium.org'
+    with self.assertLogs(level='WARNING') as logs:
+      response = self.Post('/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertIn('error', json.loads(response.body))
+    self._AssertUserDelegationLog(logs, sa, 'bar@chromium.org', True)
+    self.assertFalse(mock_pinpoint.called)
+
+  @mock.patch.object(pinpoint_request, '_ENFORCE_USER_DELEGATION', False)
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsAllowedToDelegate',
+                     mock.MagicMock(return_value=False))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_DelegationNotAllowed_ServiceAccount_NotEnforced_LogsWarning(
+      self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    for sa in ('perf-sa@skia-infra-corp.iam.gserviceaccount.com',
+               'perf-sa@SKIA-INFRA-CORP.IAM.GSERVICEACCOUNT.COM'):
+      self.UnsetCurrentUser()
+      self.SetCurrentUserOAuth(users.User(sa))
+      params = self._AddBisectTestMetadata()
+      params['user'] = 'bar@chromium.org'
+      with self.assertLogs(level='WARNING') as logs:
+        response = self.Post('/pinpoint/new/bisect', params)
+      self.assertEqual(response.status_int, 200)
+      self.assertEqual('application/json', response.content_type)
+      self.assertEqual('nosniff',
+                       response.headers.get('X-Content-Type-Options'))
+      self._AssertUserDelegationLog(logs, sa, 'bar@chromium.org', False)
+      self.assertEqual('bar@chromium.org',
+                       mock_pinpoint.call_args[0][0]['user'])
+
+  @mock.patch.object(pinpoint_request, '_ENFORCE_USER_DELEGATION', True)
+  @mock.patch.object(pinpoint_service, 'NewJob')
+  @mock.patch.object(utils, 'IsGroupMember',
+                     mock.MagicMock(side_effect=utils.GroupMemberAuthFailed))
+  @mock.patch.object(utils, 'IsValidSheriffUser',
+                     mock.MagicMock(return_value=True))
+  def testPost_DelegationMembershipCheckFails_Enforced_Returns403(
+      self, mock_pinpoint):
+    mock_pinpoint.return_value = {'jobId': 'job-1'}
+    sa = 'perf-sa@skia-infra-corp.iam.gserviceaccount.com'
+    self.UnsetCurrentUser()
+    self.SetCurrentUserOAuth(users.User(sa))
+    params = self._AddBisectTestMetadata()
+    params['user'] = 'bar@chromium.org'
+    with self.assertLogs(level='WARNING') as logs:
+      response = self.Post('/pinpoint/new/bisect', params, expect_errors=True)
+    self.assertEqual(response.status_int, 403)
+    self.assertIn('error', json.loads(response.body))
+    self._AssertUserDelegationLog(logs, sa, 'bar@chromium.org', True)
+    self.assertFalse(mock_pinpoint.called)
 
   @mock.patch.object(utils, 'IsValidSheriffUser',
                      mock.MagicMock(return_value=True))
@@ -352,6 +825,8 @@ class PinpointNewBisectRequestHandlerTest(testing_common.TestCase):
 
     expected_args = mock.call({'test': 'result'})
     self.assertEqual([expected_args], mock_pinpoint.call_args_list)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
     self.assertEqual({'error': 'something'}, json.loads(response.body))
     self.assertEqual(response.status_int, 400)
 
@@ -368,6 +843,8 @@ class PinpointNewBisectRequestHandlerTest(testing_common.TestCase):
 
     expected_args = mock.call({'test': 'result'})
     self.assertEqual([expected_args], mock_pinpoint.call_args_list)
+    self.assertEqual('application/json', response.content_type)
+    self.assertEqual('nosniff', response.headers.get('X-Content-Type-Options'))
     self.assertEqual({'foo': 'bar'}, json.loads(response.body))
 
   @mock.patch.object(utils, 'IsValidSheriffUser',

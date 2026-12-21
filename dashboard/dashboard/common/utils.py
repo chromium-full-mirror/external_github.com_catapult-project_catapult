@@ -132,6 +132,15 @@ def _ShouldUseOAuth(request_uri, has_auth_header):
   return is_oauth_endpoint and not is_excluded
 
 
+def IsOAuthRequest():
+  """Returns True if the current request authenticates via OAuth."""
+  request_uri = os.environ.get('PATH_INFO', '')
+  has_auth_header = 'HTTP_AUTHORIZATION' in os.environ
+  if not has_auth_header and has_request_context():
+    has_auth_header = bool(request.args.get('access_token'))
+  return _ShouldUseOAuth(request_uri, has_auth_header)
+
+
 def GetEmail():
   """Returns email address of the current user.
 

@@ -10,8 +10,10 @@ import json
 import logging
 import six
 
+from google.appengine.api import oauth
 from google.appengine.ext import ndb
 
+from dashboard.api import api_auth
 from dashboard.common import descriptor
 from dashboard.common import isolate_targets as iso
 from dashboard.common import math_utils
@@ -23,7 +25,7 @@ from dashboard.models import graph_data
 from dashboard.services import crrev_service
 from dashboard.services import pinpoint_service
 
-from flask import request
+from flask import Response, request
 
 _NON_CHROME_TARGETS = ['v8']
 _SUITE_CRREV_CONFIGS = {
@@ -31,18 +33,151 @@ _SUITE_CRREV_CONFIGS = {
     'webrtc_perf_tests': ['webrtc', 'src'],
 }
 
+# When a /pinpoint/new/bisect request names a "user" other than the
+# authenticated caller, _ValidateBisectUser checks utils.IsAllowedToDelegate.
+# A failed check always logs a [UserDelegation] warning. Non-service-account
+# callers (not ending in .gserviceaccount.com) are rejected with 403
+# regardless of _ENFORCE_USER_DELEGATION; service accounts are rejected with
+# 403 only when _ENFORCE_USER_DELEGATION is True.
+#
+# TODO(b/598183092): Set _ENFORCE_USER_DELEGATION to True once all delegating
+# service accounts (Skia Perf frontend service accounts) are in
+# project-pinpoint-service-account-delegation-access and the
+# check=requester_not_allowed_to_delegate warnings for /pinpoint/new/bisect
+# have stopped. Keep chromeperf@appspot.gserviceaccount.com out of the
+# delegation group (b/410661720) until enforcement here is enabled and deployed.
+_ENFORCE_USER_DELEGATION = False
+
 
 class InvalidParamsError(Exception):
-  pass
+  status_code = 400
+
+
+class AuthenticationError(InvalidParamsError):
+  status_code = 401
+
+
+class AuthorizationError(InvalidParamsError):
+  status_code = 403
+
+
+def _IsServiceAccount(email):
+  return email.lower().endswith('.gserviceaccount.com')
+
+
+def _AuthorizeCaller():
+  """Returns the authenticated caller email if authorized, else raises."""
+  try:
+    requester = utils.GetEmail()
+    requester = requester.strip() if isinstance(requester,
+                                                six.string_types) else ''
+    if not requester:
+      logging.error('[Pinpoint Request] Request is not authenticated.')
+      raise AuthenticationError('User not authenticated.')
+    if utils.IsOAuthRequest() and not _IsServiceAccount(requester):
+      client_id = oauth.get_client_id(utils.OAUTH_SCOPES)
+      if client_id not in api_auth.OAUTH_CLIENT_ID_ALLOWLIST:
+        logging.error(
+            '[Pinpoint Request] OAuth client id %s for user %s not in '
+            'allowlist', client_id, requester)
+        raise AuthorizationError('OAuth client not authorized.')
+  except oauth.OAuthRequestError as e:
+    logging.warning('[Pinpoint Request] OAuth authentication error: %s', e)
+    six.raise_from(AuthenticationError('User not authenticated.'), e)
+  if not utils.IsValidSheriffUser(requester):
+    logging.error('[Pinpoint Request] User "%s" not authorized.', requester)
+    raise AuthorizationError('User "%s" not authorized.' % requester)
+  return requester
+
+
+def _IsValidEmailFormat(email):
+  if any(ord(c) <= 0x20 or ord(c) == 0x7f or c.isspace() for c in email):
+    return False
+  parts = email.split('@')
+  return len(parts) == 2 and bool(parts[0]) and bool(parts[1])
+
+
+def _GetSingleUserParam(params):
+  """Extracts an optional single 'user' parameter from request params."""
+  if hasattr(params, 'getlist'):
+    users = params.getlist('user')
+    if len(users) > 1:
+      raise InvalidParamsError('User must be a single email address.')
+    user = users[0] if users else None
+  else:
+    user = params.get('user')
+  if user is not None and not isinstance(user, six.string_types):
+    raise InvalidParamsError('User must be a single email address.')
+  return user
+
+
+def _ValidateBisectUser(requester, params):
+  """Returns the email to record as the user of the new bisect job.
+
+  Without a "user" parameter, or when it names the authenticated caller
+  (compared case-insensitively), the job belongs to the caller. When it names
+  someone else, the named user must be a valid email address and authorized,
+  and the caller must be allowed to delegate. A failed delegation check always
+  logs a [UserDelegation] warning, rejects non-service-account callers with 403
+  immediately, and rejects service accounts with 403 when
+  _ENFORCE_USER_DELEGATION is True.
+  """
+  user = _GetSingleUserParam(params)
+  if not user:
+    return requester
+  user = user.strip()
+  if not user or user.lower() == requester.lower():
+    return requester
+  if not _IsValidEmailFormat(user):
+    raise InvalidParamsError('User must be a valid email address.')
+  if not utils.IsValidSheriffUser(user.lower()):
+    logging.error('[Pinpoint Request] Delegated user "%s" not authorized.',
+                  user)
+    raise AuthorizationError('Delegated user not authorized.')
+  if not utils.IsAllowedToDelegate(requester):
+    enforced = _ENFORCE_USER_DELEGATION or not _IsServiceAccount(requester)
+    logging.warning(
+        '[UserDelegation] endpoint=/pinpoint/new/bisect '
+        'check=requester_not_allowed_to_delegate requester=%s user=%s '
+        'enforced=%s', requester, user, enforced)
+    if enforced:
+      raise AuthorizationError('User "%s" not authorized to delegate.' %
+                               requester)
+  return user
+
+
+def _RedactJobParams(job_params):
+  if 'access_token' not in job_params:
+    return job_params
+  if hasattr(job_params, 'lists'):
+    return {
+        k: ['[REDACTED]'] if k == 'access_token' else v
+        for k, v in job_params.lists()
+    }
+  redacted = dict(job_params)
+  redacted['access_token'] = '[REDACTED]'
+  return redacted
 
 
 def _GetStatus(result):
   return 400 if isinstance(result, dict) and "error" in result else 200
 
 
+def _JsonResponse(payload, status):
+  return Response(
+      json.dumps(payload),
+      status=status,
+      mimetype='application/json',
+      headers={'X-Content-Type-Options': 'nosniff'})
+
+
 def PinpointNewBisectPost():
-  result = NewPinpointBisect(request.values)
-  return json.dumps(result), _GetStatus(result)
+  try:
+    result = _NewPinpointBisect(request.values)
+  except InvalidParamsError as e:
+    logging.error('[Pinpoint Request] Invalid params! %s', str(e))
+    return _JsonResponse({'error': str(e)}, e.status_code)
+  return _JsonResponse(result, _GetStatus(result))
 
 
 def PinpointNewPrefillPost():
@@ -70,21 +205,24 @@ def PinpointNewPerfTryPost():
   try:
     pinpoint_params = PinpointParamsFromPerfTryParams(request.values)
   except InvalidParamsError as e:
-    return json.dumps({'error': str(e)}), 400
+    return _JsonResponse({'error': str(e)}, e.status_code)
 
   result = pinpoint_service.NewJob(pinpoint_params)
-  return json.dumps(result), _GetStatus(result)
+  return _JsonResponse(result, _GetStatus(result))
 
 
 def NewPinpointBisect(job_params):
-  logging.info('Job Params: %s', job_params)
-
   try:
-    pinpoint_params = PinpointParamsFromBisectParams(job_params)
-    logging.info('[Pinpoint Request] Pinpoint Params: %s', pinpoint_params)
+    return _NewPinpointBisect(job_params)
   except InvalidParamsError as e:
-    logging.error("[Pinpoint Request] Invalid params! %s", str(e))
+    logging.error('[Pinpoint Request] Invalid params! %s', str(e))
     return {'error': str(e)}
+
+
+def _NewPinpointBisect(job_params):
+  pinpoint_params = PinpointParamsFromBisectParams(job_params)
+  logging.info('Job Params: %s', _RedactJobParams(job_params))
+  logging.info('[Pinpoint Request] Pinpoint Params: %s', pinpoint_params)
 
   logging.debug(
       '[Pinpoint Request] Making the request to legacy Pinpoint for bisection')
@@ -249,9 +387,7 @@ def PinpointParamsFromPerfTryParams(params):
     A dict of params for passing to Pinpoint to start a job, or a dict with an
     'error' field.
   """
-  if not utils.IsValidSheriffUser(params.get('user', '')):
-    user = utils.GetEmail()
-    raise InvalidParamsError('User "%s" not authorized.' % user)
+  requester = _AuthorizeCaller()
 
   test_path = params.get('test_path')
   if not test_path:
@@ -282,7 +418,6 @@ def PinpointParamsFromPerfTryParams(params):
 
   extra_test_args = params.get('extra_test_args')
 
-  email = utils.GetEmail()
   job_name = 'Try job on %s/%s' % (bot_name, suite)
 
   pinpoint_params = {
@@ -293,7 +428,7 @@ def PinpointParamsFromPerfTryParams(params):
       'end_git_hash': end_git_hash,
       'extra_test_args': extra_test_args,
       'target': target,
-      'user': email,
+      'user': requester,
       'name': job_name
   }
 
@@ -336,10 +471,8 @@ def PinpointParamsFromBisectParams(params):
     A dict of params for passing to Pinpoint to start a job, or a dict with an
     'error' field.
   """
-  user_email = params.get('user') or utils.GetEmail()
-  if not utils.IsValidSheriffUser(user_email):
-    logging.error('[Pinpoint Request] User "%s" not authorized.', user_email)
-    raise InvalidParamsError('User "%s" not authorized.' % user_email)
+  requester = _AuthorizeCaller()
+  user_email = _ValidateBisectUser(requester, params)
 
   # story_filter renamed to story in Skia
   story_filter = params.get('story_filter', params.get('story'))

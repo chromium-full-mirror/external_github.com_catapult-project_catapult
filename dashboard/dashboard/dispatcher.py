@@ -100,7 +100,6 @@ def CheckUser():
       '/internal/',
       '/jquery/',
       '/migrate_test_names',
-      '/pinpoint/',
       '/tracing/',
       '/update_pinpoint_job_culprits',
   ] + utils.OAUTH_ENDPOINTS + utils.DUAL_AUTH_ENDPOINTS
