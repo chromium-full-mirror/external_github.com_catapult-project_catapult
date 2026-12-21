@@ -38,6 +38,7 @@ handlers:
 
 - url: /cron/.*
   script: auto
+  login: admin
   secure: always
 
 - url: /dashboard/static/
