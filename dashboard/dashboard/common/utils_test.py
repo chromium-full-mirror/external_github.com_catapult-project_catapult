@@ -8,6 +8,7 @@ from __future__ import absolute_import
 
 import base64
 import json
+import os
 import unittest
 
 from unittest import mock
@@ -496,6 +497,61 @@ class UtilsTest(testing_common.TestCase):
     self.assertEqual('[{"a": "aa", "b": "bb"}, {"c": "cc"}]',
                      json.dumps(utils.ConvertBytesBeforeJsonDumps(list_obj)),
                      'Fail converting list object')
+
+  def testStripHttpProxyMiddleware_RemovesHttpProxy(self):
+    seen_environ = {}
+
+    def _InnerApp(environ, start_response):
+      seen_environ.update(environ)
+      start_response('200 OK', [])
+      return [b'ok']
+
+    wrapped = utils.StripHttpProxyMiddleware(_InnerApp)
+    start_response = mock.MagicMock()
+    result = wrapped(
+        {
+            'HTTP_PROXY': 'http://proxy.invalid:8080',
+            'HTTP_X_CUSTOM': 'keep',
+            'REQUEST_METHOD': 'POST',
+        }, start_response)
+
+    self.assertEqual(result, [b'ok'])
+    start_response.assert_called_once_with('200 OK', [])
+    self.assertNotIn('HTTP_PROXY', seen_environ)
+    self.assertEqual(seen_environ.get('HTTP_X_CUSTOM'), 'keep')
+    self.assertEqual(seen_environ.get('REQUEST_METHOD'), 'POST')
+
+  def testStripHttpProxyMiddleware_NoProxyHeaderUnchanged(self):
+    seen_environ = {}
+
+    def _InnerApp(environ, start_response):
+      seen_environ.update(environ)
+      start_response('200 OK', [])
+      return [b'ok']
+
+    wrapped = utils.StripHttpProxyMiddleware(_InnerApp)
+    result = wrapped({'HTTP_HOST': 'example.com'}, mock.MagicMock())
+
+    self.assertEqual(result, [b'ok'])
+    self.assertEqual(seen_environ, {'HTTP_HOST': 'example.com'})
+
+  @mock.patch.object(utils.oauth2_utils, 'GetAppDefaultCredentials')
+  def testServiceAccountHttp_DisablesProxyLookup(self, mock_creds):
+    mock_creds.return_value = mock.MagicMock()
+    with mock.patch.dict(os.environ,
+                         {'HTTP_PROXY': 'http://proxy.invalid:8080'}):
+      http_default = utils.ServiceAccountHttp()
+      http_timeout = utils.ServiceAccountHttp(timeout=60)
+
+      self.assertIsNone(http_default.timeout)
+      self.assertIsNone(http_default.http.proxy_info)
+      self.assertIs(http_default._request.http, http_default.http)
+      self.assertIsNone(http_default._request.http.proxy_info)
+
+      self.assertEqual(http_timeout.timeout, 60)
+      self.assertIsNone(http_timeout.http.proxy_info)
+      self.assertIs(http_timeout._request.http, http_timeout.http)
+      self.assertIsNone(http_timeout._request.http.proxy_info)
 
 
 def _MakeMockFetch(base64_encoded=True, status=200):

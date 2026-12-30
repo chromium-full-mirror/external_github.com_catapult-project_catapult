@@ -120,7 +120,7 @@ def _RequestAndProcessHttpErrors(url, use_auth, scope, **kwargs):
   if use_auth:
     http = utils.ServiceAccountHttp(timeout=60, scope=scope)
   else:
-    http = httplib2.Http(timeout=60)
+    http = httplib2.Http(timeout=60, proxy_info=None)
   logging.info('url: %s; use_auth: %s; kwargs: %s', url, use_auth, kwargs)
 
   response, content = http.request(url, **kwargs)

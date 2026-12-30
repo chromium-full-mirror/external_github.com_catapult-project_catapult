@@ -8,6 +8,7 @@ from __future__ import absolute_import
 
 import logging
 
+from dashboard.common import utils
 from dashboard.pinpoint import handlers
 
 from flask import Flask, request as flask_request, make_response
@@ -15,7 +16,9 @@ from flask import Flask, request as flask_request, make_response
 APP = Flask(__name__)
 
 from google.appengine.api import wrap_wsgi_app
-APP.wsgi_app = wrap_wsgi_app(APP.wsgi_app, use_deferred=True)
+
+APP.wsgi_app = utils.StripHttpProxyMiddleware(
+    wrap_wsgi_app(APP.wsgi_app, use_deferred=True))
 
 
 @APP.route('/api/jobs')

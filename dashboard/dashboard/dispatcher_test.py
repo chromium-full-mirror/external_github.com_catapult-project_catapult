@@ -11,6 +11,7 @@ import os
 import unittest
 from unittest import mock
 
+import flask
 from google.appengine.api import users
 import webtest
 
@@ -22,12 +23,57 @@ from dashboard.services import pinpoint_service
 
 class DispatcherTest(unittest.TestCase):
 
-  def testImport(self):
+  def setUp(self):
+    super().setUp()
+    # wrap_wsgi_app replaces os.environ with RequestLocalEnviron and copies WSGI
+    # entries into it without restoring them after a request returns.
+    orig_env = dict(os.environ)
+
+    def _RestoreEnviron():
+      os.environ.clear()
+      os.environ.update(orig_env)
+
+    self.addCleanup(_RestoreEnviron)
+
+  def _ImportDispatcher(self):
     # load_from_prod requires this:
     os.environ['APPLICATION_ID'] = 'testbed-test'
+    with mock.patch('google.cloud.logging.Client'):
+      # pylint: disable=import-outside-toplevel
+      from dashboard import dispatcher
+    return dispatcher
 
-    # pylint: disable=import-outside-toplevel
-    from dashboard import dispatcher  # pylint: disable=unused-import
+  def testImport(self):
+    self._ImportDispatcher()
+
+  def testStripsHttpProxyHeader(self):
+    dispatcher = self._ImportDispatcher()
+    ambient_http_proxy = os.environ.get('HTTP_PROXY')
+    seen = {}
+
+    def _FakeNavbar():
+      seen['os_env_http_proxy'] = os.environ.get('HTTP_PROXY')
+      seen['os_env_custom'] = os.environ.get('HTTP_X_CUSTOM_HEADER')
+      seen['wsgi_http_proxy'] = flask.request.environ.get('HTTP_PROXY')
+      seen['header_custom'] = flask.request.headers.get('X-Custom-Header')
+      return 'ok', 200
+
+    app = webtest.TestApp(dispatcher.APP)
+    with mock.patch.object(
+        dispatcher.navbar, 'NavbarHandlerPost', side_effect=_FakeNavbar):
+      response = app.post(
+          '/navbar',
+          headers={
+              'Proxy': 'http://proxy.invalid:8080',
+              'X-Custom-Header': 'preserved',
+          })
+
+    self.assertEqual(response.status_int, 200)
+    self.assertIsNone(seen['wsgi_http_proxy'])
+    self.assertNotEqual(seen['os_env_http_proxy'], 'http://proxy.invalid:8080')
+    self.assertEqual(seen['os_env_http_proxy'], ambient_http_proxy)
+    self.assertEqual(seen['os_env_custom'], 'preserved')
+    self.assertEqual(seen['header_custom'], 'preserved')
 
 
 @mock.patch.object(pinpoint_request, 'FindMagnitudeBetweenCommits',

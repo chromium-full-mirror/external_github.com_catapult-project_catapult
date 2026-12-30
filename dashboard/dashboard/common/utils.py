@@ -682,12 +682,27 @@ def ServiceAccountHttp(scope=EMAIL_SCOPE, timeout=None):
   assert scope, "ServiceAccountHttp scope must not be None."
 
   import google_auth_httplib2  # pylint: disable=import-outside-toplevel
+  import httplib2  # pylint: disable=import-outside-toplevel
 
   credentials = oauth2_utils.GetAppDefaultCredentials(scope)
-  http = google_auth_httplib2.AuthorizedHttp(credentials)
-  if timeout:
-    http.timeout = timeout
-  return http
+  base_http = httplib2.Http(timeout=timeout or None, proxy_info=None)
+  return google_auth_httplib2.AuthorizedHttp(credentials, http=base_http)
+
+
+class StripHttpProxyMiddleware:
+  """WSGI middleware that strips HTTP_PROXY from the request environ.
+
+  App Engine's wrap_wsgi_app copies string WSGI environ variables into
+  request-local os.environ. Removing HTTP_PROXY before wrap_wsgi_app runs
+  prevents an incoming Proxy header from setting os.environ['HTTP_PROXY'].
+  """
+
+  def __init__(self, app):
+    self._app = app
+
+  def __call__(self, environ, start_response):
+    environ.pop('HTTP_PROXY', None)
+    return self._app(environ, start_response)
 
 
 @ndb.transactional(

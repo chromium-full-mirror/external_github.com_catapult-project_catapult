@@ -7,6 +7,7 @@ from __future__ import division
 from __future__ import absolute_import
 
 from six.moves import http_client
+import os
 import socket
 import unittest
 
@@ -14,6 +15,7 @@ from unittest import mock
 
 from google.appengine.api import urlfetch_errors
 from google.appengine.ext import testbed
+import httplib2
 
 from dashboard.common import utils
 from dashboard.services import request
@@ -187,7 +189,28 @@ class AuthTest(_RequestTest):
     http.request.return_value = ({'status': '200'}, 'response')
     response = request.Request('https://example.com', use_auth=False)
 
-    httplib2_http.assert_called_once_with(timeout=60)
+    httplib2_http.assert_called_once_with(timeout=60, proxy_info=None)
     http.request.assert_called_once_with('https://example.com', method='GET')
     self.assertEqual(self._request.call_count, 0)
     self.assertEqual(response, 'response')
+
+  def testNoAuthIgnoresHttpProxyEnv(self):
+    captured_http = []
+
+    def _FakeRequest(http_self, url, **kwargs):
+      del url, kwargs
+      captured_http.append(http_self)
+      return {'status': '200'}, 'response'
+
+    with mock.patch.dict(
+        os.environ, {
+            'HTTP_PROXY': 'http://proxy.invalid:8080',
+            'HTTPS_PROXY': 'http://proxy.invalid:8080',
+        }):
+      with mock.patch.object(
+          httplib2.Http, 'request', autospec=True, side_effect=_FakeRequest):
+        response = request.Request('https://example.com', use_auth=False)
+
+    self.assertEqual(response, 'response')
+    self.assertEqual(len(captured_http), 1)
+    self.assertIsNone(captured_http[0].proxy_info)
